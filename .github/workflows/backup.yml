@@ -1,0 +1,91 @@
+# نسخة احتياطية يومية لقاعدة «دير» كاملة: كل جداول public والحسابات (بلا كلمات مرور)، على دفعات عبر REST بمفتاح الخدمة.
+# تُفحص (تُحوَّل إلى SQL كاملة) ثم تُشفَّر (AES-256) وتبقى 7 أيام في Artifacts.
+# المستودع عام لأن دقائق Actions فيه مجانية بلا حد. ملف النسخة مشفّر فقط (يقدر أي حساب GitHub ينزّله، ولا يفتحه
+# إلا BACKUP_PASSPHRASE، فهي 20 حرفاً فأكثر). السجل فيه أعداد فقط.
+# الأسرار (Settings → Secrets and variables → Actions):
+#   SUPABASE_SERVICE_ROLE_KEY   مفتاح الخدمة (Supabase → Project Settings → API Keys → secret)
+#   BACKUP_PASSPHRASE           كلمة سر التشفير (بدونها لا تُفتح النسخة)
+name: Database backup
+
+on:
+  schedule:
+    - cron: '17 1 * * *'   # يومياً 3:17 صباحاً بتوقيت الخرطوم
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write   # لإبقاء الجدولة حية (GitHub يوقفها في المستودع العام بعد 60 يوماً بلا نشاط)
+
+concurrency:
+  group: backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SUPABASE_URL: https://pqneqwdagizqigcxwdza.supabase.co
+    steps:
+      - name: Check secrets
+        env:
+          KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          PASS: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          for v in KEY PASS; do
+            if [ -z "${!v}" ]; then echo "::error::سر ناقص. أضف SUPABASE_SERVICE_ROLE_KEY و BACKUP_PASSPHRASE في إعدادات المستودع."; exit 1; fi
+          done
+          if [ "${#PASS}" -lt 20 ]; then echo "::error::BACKUP_PASSPHRASE أقصر من 20 حرفاً"; exit 1; fi
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Export, verify and encrypt
+        env:
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          PASS: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          name="deer-db-$(date -u +%Y-%m-%d)"
+          node tools/backup/export_rest.mjs "$RUNNER_TEMP/$name.ndjson.gz" > "$RUNNER_TEMP/stats.json"
+          # الفحص: النسخة كاملة (سطر النهاية) وتتحول إلى SQL
+          node tools/restore/backup_to_sql.mjs "$RUNNER_TEMP/$name.ndjson.gz" "$RUNNER_TEMP/check.sql" > /dev/null
+          rm -f "$RUNNER_TEMP/check.sql"
+          size=$(stat -c %s "$RUNNER_TEMP/$name.ndjson.gz")
+          if [ "$size" -lt 100000 ]; then echo "::error::النسخة صغيرة بشكل غير طبيعي ($size بايت)"; exit 1; fi
+          printf '%s' "$PASS" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+            --symmetric --cipher-algo AES256 -o "$RUNNER_TEMP/$name.ndjson.gz.gpg" "$RUNNER_TEMP/$name.ndjson.gz"
+          shred -u "$RUNNER_TEMP/$name.ndjson.gz"
+          {
+            echo "NAME=$name"
+            echo "SIZE=$size"
+            echo "TABLES=$(node -p "require('$RUNNER_TEMP/stats.json').tables")"
+            echo "ROWS=$(node -p "require('$RUNNER_TEMP/stats.json').rows")"
+          } >> "$GITHUB_ENV"
+          echo "### نسخة $name: $(numfmt --to=iec $size)، $(cat "$RUNNER_TEMP/stats.json")" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: ${{ runner.temp }}/${{ env.NAME }}.ndjson.gz.gpg
+          retention-days: 7
+          compression-level: 0
+
+      - name: Record for monitoring
+        env:
+          KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          auth=()
+          case "$KEY" in sb_secret_*) ;; *) auth=(-H "Authorization: Bearer $KEY") ;; esac
+          curl -fsS -o /dev/null -X POST "$SUPABASE_URL/rest/v1/rpc/backup_mark" -H "apikey: $KEY" "${auth[@]}" \
+            -H 'content-type: application/json' \
+            -d "{\"p_bytes\": $SIZE, \"p_tables\": $TABLES, \"p_rows\": $ROWS}"
+
+      - name: Keep the schedule alive
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/backup.yml/enable" || true
