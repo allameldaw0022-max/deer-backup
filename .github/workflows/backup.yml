@@ -11,6 +11,9 @@ on:
   schedule:
     - cron: '17 1 * * *'   # يومياً 3:17 صباحاً بتوقيت الخرطوم
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/run']   # تشغيل فوري بتعديل هذا الملف (من الجلسة بلا مفتاح API)
 
 permissions:
   contents: read
